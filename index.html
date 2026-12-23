@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="es-AR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gastos</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Gastos">
+<meta name="theme-color" content="#f4f5f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131615" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="iconos/icono-180.png">
+<link rel="icon" href="iconos/icono-192.png">
+<link rel="stylesheet" href="estilos.css">
+</head>
+<body>
+<main id="vista"></main>
+
+<nav id="tabs">
+  <button data-ir="inicio">Inicio</button>
+  <button data-ir="historial">Historial</button>
+  <button data-ir="ajustes">Ajustes</button>
+</nav>
+
+<dialog id="dlg">
+  <form id="form-mov" novalidate>
+    <h2 id="dlg-titulo"></h2>
+    <p id="dlg-aviso" class="aviso" hidden>Este mes ya cerró. El cambio modifica su resultado y el acumulado.</p>
+    <label>Monto
+      <input id="f-monto" class="monto" inputmode="decimal" autocomplete="off" placeholder="0">
+    </label>
+    <p class="previa" data-previa="f-monto"></p>
+    <fieldset id="f-tipos"><legend>Tipo</legend><div id="f-chips" class="chips"></div></fieldset>
+    <label id="f-fijo-fila" class="check"><input id="f-fijo" type="checkbox"> Es un gasto fijo</label>
+    <label>Fecha <input id="f-fecha" type="date"></label>
+    <label><span id="f-nota-label">Nota (opcional)</span> <input id="f-nota" maxlength="120" autocomplete="off"></label>
+    <p id="f-error" class="error" role="alert"></p>
+    <button class="principal">Guardar</button>
+    <div class="fila">
+      <button type="button" class="texto" data-accion="cancelar">Cancelar</button>
+      <button type="button" class="texto peligro" id="f-borrar" data-accion="borrar-mov">Borrar</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="modal" aria-labelledby="m-titulo">
+  <form id="form-modal" novalidate>
+    <h2 id="m-titulo"></h2>
+    <p id="m-texto"></p>
+    <input id="m-campo" maxlength="40" autocomplete="off" aria-labelledby="m-titulo">
+    <p id="m-error" class="error" role="alert"></p>
+    <div class="fila">
+      <button type="button" class="secundario" id="m-no">Cancelar</button>
+      <button class="principal" id="m-si"></button>
+    </div>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
