@@ -1,7 +1,7 @@
 // Guarda la app en el teléfono para que abra sin internet.
 // IMPORTANTE: subir el número de VERSION cada vez que cambie cualquier archivo.
 const PREFIJO = 'app-gastos-';
-const VERSION = PREFIJO + '7';
+const VERSION = PREFIJO + '8';
 const ARCHIVOS = ['./', 'index.html', 'estilos.css', 'app.js', 'manifest.webmanifest',
   'iconos/icono-180.png', 'iconos/icono-192.png', 'iconos/icono-512.png'];
 

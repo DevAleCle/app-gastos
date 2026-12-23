@@ -2,7 +2,10 @@
 /*
  * Los datos viven solo en este dispositivo (IndexedDB).
  * Los montos se guardan en centavos (enteros) para evitar errores de redondeo.
- * Un mes queda "abierto" cuando tiene su movimiento de clase 'inicial'.
+ * Los movimientos se agrupan en ciclos { id, inicio, fin, cerrado }, que van de un cobro al siguiente.
+ * El campo 'mes' de un movimiento es el id de su ciclo ('2026-12' en los datos de la versión 1).
+ * Un ciclo se guarda recién cuando se carga su ingreso, el movimiento de clase 'inicial'.
+ * 'cerrado' indica que se terminó a mano, antes de su fecha de fin.
  */
 
 const $ = (sel) => document.querySelector(sel);
@@ -22,13 +25,23 @@ let mesMostrado;
 const dos = (n) => String(n).padStart(2, '0');
 const nuevoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-const hoy = () => { const d = new Date(); return `${d.getFullYear()}-${dos(d.getMonth() + 1)}-${dos(d.getDate())}`; };
-const mesActual = () => hoy().slice(0, 7);
+const iso = (d) => `${d.getFullYear()}-${dos(d.getMonth() + 1)}-${dos(d.getDate())}`;
+const aFecha = (f) => { const [a, m, d] = f.split('-').map(Number); return new Date(a, m - 1, d); };
+const hoy = () => iso(new Date());
+const sumarDias = (f, n) => { const d = aFecha(f); d.setDate(d.getDate() + n); return iso(d); };
+const diasEntre = (a, b) => Math.round((aFecha(b) - aFecha(a)) / 864e5);
+// Día 'dia' del mes m (1 a 12, o más para los años siguientes); si no existe, el último de ese mes.
+const diaEn = (a, m, dia) => iso(new Date(a, m - 1, Math.min(dia, new Date(a, m, 0).getDate())));
 const ultimoDia = (mes) => { const [a, m] = mes.split('-').map(Number); return `${mes}-${dos(new Date(a, m, 0).getDate())}`; };
-const nombreMes = (mes) => {
-  const [a, m] = mes.split('-').map(Number);
-  return `${new Date(a, m - 1, 1).toLocaleDateString('es-AR', { month: 'long' })} ${a}`;
+const nombreCiclo = ({ inicio, fin }) => {
+  const d = aFecha(inicio), h = aFecha(fin);
+  if (inicio.endsWith('-01') && fin === ultimoDia(inicio.slice(0, 7))) {
+    return `${d.toLocaleDateString('es-AR', { month: 'long' })} ${d.getFullYear()}`;
+  }
+  const corta = (x) => `${x.getDate()} ${x.toLocaleDateString('es-AR', { month: 'short' }).replace('.', '')}`;
+  return `${corta(d)} – ${corta(h)} ${h.getFullYear()}`;
 };
+const nombreMes = (id) => nombreCiclo(ciclo(id));
 const fechaCorta = (f) => `${f.slice(8)}/${f.slice(5, 7)}`;
 
 function plata(centavos) {
@@ -49,7 +62,7 @@ function leerMonto(texto) {
 
 // ---------- Modal propio (en lugar de alert, confirm y prompt) ----------
 // Devuelve una promesa: null si se cancela; si se acepta, el texto del campo, o true si no hay campo.
-function abrirModal({ titulo, texto = '', boton, destructivo = false, cancelable = true, valor, validar }) {
+function abrirModal({ titulo, texto = '', boton, destructivo = false, cancelable = true, valor, validar, numerico = false }) {
   const modal = $('#modal'), campo = $('#m-campo'), conCampo = valor !== undefined;
   if (modal.open) modal.close();
   $('#m-titulo').textContent = titulo;
@@ -61,6 +74,7 @@ function abrirModal({ titulo, texto = '', boton, destructivo = false, cancelable
   $('#m-no').hidden = !cancelable;
   campo.hidden = !conCampo;
   campo.value = conCampo ? valor : '';
+  campo.inputMode = numerico ? 'numeric' : 'text';
   return new Promise((ok) => {
     let resultado = null;
     $('#m-no').onclick = () => modal.close();
@@ -100,17 +114,20 @@ async function leerEstado() {
   });
 }
 
+async function escribir(clave, valor) {
+  const db = await conexion;
+  await new Promise((ok, mal) => {
+    const tx = db.transaction('datos', 'readwrite');
+    tx.objectStore('datos').put(valor, clave);
+    tx.oncomplete = ok;
+    tx.onerror = tx.onabort = () => mal(tx.error);
+  });
+}
+
 // Primero guarda y recién después actualiza la pantalla: lo que se ve siempre está guardado.
 async function guardar(nuevo) {
-  try {
-    const db = await conexion;
-    await new Promise((ok, mal) => {
-      const tx = db.transaction('datos', 'readwrite');
-      tx.objectStore('datos').put(nuevo, 'estado');
-      tx.oncomplete = ok;
-      tx.onerror = tx.onabort = () => mal(tx.error);
-    });
-  } catch (e) {
+  try { await escribir('estado', nuevo); }
+  catch (e) {
     await avisar('No se pudo guardar', (e && e.message) || '');
     return false;
   }
@@ -143,19 +160,72 @@ function conColores(e) {
   return { ...e, tipos };
 }
 
+// Versión 1: los ciclos eran siempre meses calendario y no se guardaban.
+function migrar(e) {
+  if (e.version !== 1) return e;
+  const ciclos = [...new Set(e.movimientos.map((m) => m.mes))].sort()
+    .map((id) => ({ id, inicio: `${id}-01`, fin: ultimoDia(id), cerrado: false }));
+  return { ...e, version: 2, diaCobro: 1, ciclos };
+}
+
 const estadoInicial = () => ({
-  version: 1,
+  version: 2,
   ultimoBackup: null,
   tipos: ['Supermercado', 'Transporte', 'Servicios', 'Salidas', 'Salud', 'Otros']
     .map((nombre) => ({ id: nuevoId(), nombre, archivado: false })),
   movimientos: [],
-  fijosRevisados: null, // último mes en el que ya se decidió qué gastos fijos repetir
+  fijosRevisados: null, // último ciclo en el que ya se decidió qué gastos fijos repetir
+  diaCobro: 1,
+  ciclos: [], // del más viejo al más nuevo
 });
+
+// ---------- Ciclos ----------
+const MIN_DIAS = 15; // un cobro a menos días del inicio es el mismo que abrió el ciclo, adelantado o atrasado
+
+// Fin de un ciclo: el día anterior al primer cobro posterior a 'despuesDe'.
+function finDe(inicio, despuesDe, dia = estado.diaCobro) {
+  const [a, m] = inicio.split('-').map(Number);
+  for (let i = 0; ; i++) {
+    const cobro = diaEn(a, m + i, dia);
+    if (cobro > despuesDe && diasEntre(inicio, cobro) >= MIN_DIAS) return sumarDias(cobro, -1);
+  }
+}
+const ultimoCiclo = () => estado.ciclos[estado.ciclos.length - 1];
+
+// El ciclo en curso. Si el último terminó, devuelve el que sigue, que se guarda al cargar su ingreso.
+function cicloActual() {
+  const ultimo = ultimoCiclo();
+  if (ultimo && !ultimo.cerrado && hoy() <= ultimo.fin) return ultimo;
+  let inicio;
+  if (ultimo) inicio = ultimo.cerrado ? ultimo.fin : sumarDias(ultimo.fin, 1);
+  else {
+    const [a, m] = hoy().split('-').map(Number);
+    inicio = diaEn(a, m, estado.diaCobro);
+    if (inicio > hoy()) inicio = diaEn(a, m - 1, estado.diaCobro);
+  }
+  let fin = finDe(inicio, inicio);
+  while (fin < hoy()) { inicio = sumarDias(fin, 1); fin = finDe(inicio, inicio); } // ciclos salteados
+  return { id: inicio, inicio, fin, cerrado: false };
+}
+const mesActual = () => cicloActual().id;
+const ciclo = (id) => estado.ciclos.find((c) => c.id === id) || cicloActual();
+
+// Cambia un ciclo; los movimientos con fecha posterior a su nuevo fin pasan a ese día.
+function conCiclo(e, id, cambios) {
+  const fin = cambios.fin;
+  return { ...e,
+    ciclos: e.ciclos.map((c) => (c.id === id ? { ...c, ...cambios } : c)),
+    movimientos: e.movimientos.map((m) => (m.mes === id && m.fecha > fin ? { ...m, fecha: fin } : m)) };
+}
+const avisoPosteriores = (id, fin) => {
+  const n = movsDe(id).filter((m) => m.fecha > fin).length;
+  return n ? ` Movimientos con fecha posterior, que pasan al ${fechaCorta(fin)}: ${n}.` : '';
+};
 
 // ---------- Cálculos ----------
 const movsDe = (mes) => estado.movimientos.filter((m) => m.mes === mes);
 const abierto = (mes) => estado.movimientos.some((m) => m.mes === mes && m.clase === 'inicial');
-const mesesCargados = () => [...new Set(estado.movimientos.map((m) => m.mes))].sort().reverse();
+const mesesCargados = () => estado.ciclos.map((c) => c.id).reverse(); // del más nuevo al más viejo
 const punto = (id) => `<i class="punto" style="background:${colorTipo(id)}"></i>`;
 const colorTipo = (id) => (estado.tipos.find((t) => t.id === id) || { color: 'var(--suave)' }).color;
 const nombreTipo = (id) => (estado.tipos.find((t) => t.id === id) || { nombre: 'Sin tipo' }).nombre;
@@ -169,23 +239,32 @@ function totales(mes) {
   }
   return { ingresos, gastos, fijos, variables: gastos - fijos, saldo: ingresos - gastos };
 }
-// Lo que sobró (o faltó) en los meses cerrados. No se suma al disponible.
-const acumulado = () => mesesCargados().filter((m) => m < mesActual()).reduce((s, m) => s + totales(m).saldo, 0);
+// Lo que sobró (o faltó) en los ciclos cerrados. No se suma al disponible.
+const mesesCerrados = () => { const actual = mesActual(); return mesesCargados().filter((m) => m !== actual); };
+const acumulado = () => mesesCerrados().reduce((s, m) => s + totales(m).saldo, 0);
 
 // Gastos fijos del último mes cargado, mientras no se haya decidido si repetirlos en el actual.
 function fijosPendientes() {
   const mes = mesActual();
   if (!abierto(mes) || estado.fijosRevisados === mes) return [];
-  const anterior = mesesCargados().find((m) => m < mes);
+  const anterior = mesesCerrados()[0];
   return anterior ? movsDe(anterior).filter((m) => m.fijo).sort((a, b) => a.fecha.localeCompare(b.fecha)) : [];
 }
-const mismoDia = (fecha, mes) => { const f = mes + fecha.slice(7), fin = ultimoDia(mes); return f > fin ? fin : f; };
+// El mismo día del mes, ubicado dentro del ciclo.
+function mismoDia(fecha, { inicio, fin }) {
+  const [a, m] = inicio.split('-').map(Number);
+  for (let i = 0; ; i++) {
+    const f = diaEn(a, m + i, Number(fecha.slice(8)));
+    if (f > fin) return fin;
+    if (f >= inicio) return f;
+  }
+}
 const montoEditable = (centavos) => (centavos / 100).toLocaleString('es-AR', { maximumFractionDigits: 2 });
 
 // ---------- Vistas ----------
 const htmlAcumulado = () => {
   const a = acumulado();
-  return `<div class="panel acumulado"><span>Acumulado<br><span class="suave">Meses anteriores, no se suma al disponible</span></span>
+  return `<div class="panel acumulado"><span>Acumulado<br><span class="suave">Ciclos anteriores, no se suma al disponible</span></span>
     <b id="acumulado" class="num ${a < 0 ? 'negativo' : ''}">${plata(a)}</b></div>`;
 };
 
@@ -202,7 +281,7 @@ function htmlMes(mes, conAcumulado) {
   const tipos = [...porTipo].sort((a, b) => b[1] - a[1]);
 
   return `
-    <p class="suave">${conAcumulado ? 'Disponible' : 'Resultado del mes'}</p>
+    <p class="suave">${conAcumulado ? 'Disponible' : 'Resultado del ciclo'}</p>
     <div id="disponible" class="disponible num ${t.saldo < 0 ? 'negativo' : ''}">${plata(t.saldo)}</div>
     <div class="totales">
       <span class="suave">Ingresos <b class="num">${plata(t.ingresos)}</b></span>
@@ -217,7 +296,7 @@ function htmlMes(mes, conAcumulado) {
     <h2>Movimientos</h2>
     <ul class="lista">${movs.map((m) => {
       const esGasto = m.clase === 'gasto';
-      const titulo = esGasto ? nombreTipo(m.tipo) : m.clase === 'inicial' ? 'Ingreso del mes' : 'Ingreso extra';
+      const titulo = esGasto ? nombreTipo(m.tipo) : m.clase === 'inicial' ? 'Ingreso inicial' : 'Ingreso extra';
       return `<li><button class="item" data-accion="editar" data-id="${esc(m.id)}">
         <span>${esGasto ? punto(m.tipo) : ''}${esc(titulo)}<small>${fechaCorta(m.fecha)}${m.fijo ? ' · Fijo' : ''}${m.nota ? ' · ' + esc(m.nota) : ''}</small></span>
         <span class="num ${esGasto ? 'gasto' : 'ingreso'}">${esGasto ? '−' : '+'}${plata(m.monto)}</span></button></li>`;
@@ -226,15 +305,20 @@ function htmlMes(mes, conAcumulado) {
 
 function vistaInicio() {
   const mes = mesActual();
-  if (abierto(mes)) return `<h1>${nombreMes(mes)}</h1>${htmlMes(mes, true)}`;
+  const actual = ciclo(mes), ultimo = ultimoCiclo();
+  if (abierto(mes)) return `<h1>${nombreMes(mes)}</h1>
+    <div class="ciclo"><span class="suave">Termina el ${fechaCorta(actual.fin)}</span>
+      <button class="texto" data-accion="terminar-ciclo">Terminar ciclo</button></div>${htmlMes(mes, true)}`;
+  const seguir = ultimo && actual.inicio <= sumarDias(ultimo.fin, 1);
   return `<h1>${nombreMes(mes)}</h1>
     <form id="form-inicial" class="panel" novalidate>
-      <b>Empezá el mes con tu ingreso</b>
+      <b>Empezá el ciclo con tu ingreso</b>
       <p class="suave">Cargalo para poder registrar gastos. Después lo podés corregir.</p>
-      <label>Ingreso del mes <input id="i-monto" class="monto" inputmode="decimal" autocomplete="off" placeholder="0"></label>
+      <label>Ingreso inicial <input id="i-monto" class="monto" inputmode="decimal" autocomplete="off" placeholder="0"></label>
       <p class="previa" data-previa="i-monto"></p>
       <p id="i-error" class="error" role="alert"></p>
-      <button class="principal">Empezar el mes</button>
+      <button class="principal">Empezar el ciclo</button>
+      ${seguir ? `<button type="button" class="texto" style="width:100%" data-accion="seguir-ciclo">Todavía no cobré: seguir con el ciclo anterior</button>` : ''}
     </form>${htmlAcumulado()}`;
 }
 
@@ -251,7 +335,7 @@ function vistaFijos() {
         const nombre = nombreTipo(m.tipo) + (m.nota ? ' · ' + m.nota : '');
         return `<li class="repetir" data-id="${esc(m.id)}">
           <label class="check"><input type="checkbox" ${ya ? '' : 'checked'}>
-            <span>${punto(m.tipo)}${esc(nombre)}<small>${fechaCorta(mismoDia(m.fecha, mes))}${ya ? ' · Ya hay uno igual este mes' : ''}</small></span></label>
+            <span>${punto(m.tipo)}${esc(nombre)}<small>${fechaCorta(mismoDia(m.fecha, ciclo(mes)))}${ya ? ' · Ya hay uno igual en este ciclo' : ''}</small></span></label>
           <input class="r-monto" inputmode="decimal" autocomplete="off" aria-label="Monto de ${esc(nombre)}" value="${montoEditable(m.monto)}"></li>`;
       }).join('')}</ul>
       <p id="r-error" class="error" role="alert"></p>
@@ -264,20 +348,25 @@ function vistaFijos() {
 }
 
 function vistaHistorial() {
-  const meses = mesesCargados().filter((m) => m < mesActual());
+  const meses = mesesCerrados();
   return `<h1>Historial</h1>` + (meses.length ? `<ul class="lista">${meses.map((m) => {
     const t = totales(m);
     return `<li><button class="item" data-accion="ver-mes" data-mes="${esc(m)}">
       <span><span class="mayus" style="display:block">${nombreMes(m)}</span><small class="num">Ingresos ${plata(t.ingresos)}</small><small class="num">Gastos ${plata(t.gastos)}</small></span>
       <b class="num ${t.saldo < 0 ? 'negativo' : ''}">${plata(t.saldo)}</b></button></li>`;
-  }).join('')}</ul>` : '<p class="suave">Cuando termine este mes, lo vas a encontrar acá.</p>');
+  }).join('')}</ul>` : '<p class="suave">Cuando termine este ciclo, lo vas a encontrar acá.</p>');
 }
 
 const vistaMes = (mes) => `<button class="texto" data-ir="historial">‹ Historial</button>
-  <h1>${nombreMes(mes)}</h1><p class="aviso">Mes cerrado. Podés corregirlo si te faltó algo.</p>${htmlMes(mes, false)}`;
+  <h1>${nombreMes(mes)}</h1><p class="aviso">Ciclo cerrado. Podés corregirlo si te faltó algo.</p>${htmlMes(mes, false)}`;
 
 function vistaAjustes() {
+  const actual = cicloActual();
   return `<h1>Ajustes</h1>
+    <h2>Día de cobro</h2>
+    <div class="panel item"><span>Día ${estado.diaCobro} de cada mes
+      <small>El ciclo actual termina el ${fechaCorta(actual.fin)}</small></span>
+      <button class="texto" data-accion="dia-cobro">Cambiar</button></div>
     <h2>Tipos de gasto</h2>
     <ul class="lista">${estado.tipos.filter((t) => !t.archivado).map((t) => `<li class="item">
       <span>${punto(t.id)}${esc(t.nombre)}</span><span style="white-space:nowrap">
@@ -308,21 +397,22 @@ function ir(nombre, mes) { ruta = { nombre, mes }; pintar(); scrollTo(0, 0); }
 function abrirForm(clase, mes, mov) {
   edicion = { id: mov ? mov.id : null, clase, mes };
   const esGasto = clase === 'gasto';
-  $('#dlg-titulo').textContent = (mov ? 'Editar ' : 'Agregar ') + (esGasto ? 'gasto' : clase === 'inicial' ? 'ingreso del mes' : 'ingreso');
-  $('#dlg-aviso').hidden = mes >= mesActual();
+  $('#dlg-titulo').textContent = (mov ? 'Editar ' : 'Agregar ') + (esGasto ? 'gasto' : clase === 'inicial' ? 'ingreso inicial' : 'ingreso');
+  const { inicio, fin } = ciclo(mes), esActual = mes === mesActual();
+  $('#dlg-aviso').hidden = esActual;
   $('#f-monto').value = mov ? montoEditable(mov.monto) : '';
   $('#f-tipos').hidden = !esGasto;
   $('#f-chips').innerHTML = estado.tipos.filter((t) => !t.archivado || (mov && mov.tipo === t.id)).map((t) =>
     `<label><input type="radio" name="tipo" value="${esc(t.id)}" ${mov && mov.tipo === t.id ? 'checked' : ''}><span>${punto(t.id)}${esc(t.nombre)}</span></label>`).join('');
   $('#f-fijo-fila').hidden = !esGasto;
   $('#f-fijo').checked = !!(mov && mov.fijo);
-  $('#f-fecha').min = `${mes}-01`;
-  $('#f-fecha').max = ultimoDia(mes);
-  $('#f-fecha').value = mov ? mov.fecha : mes === mesActual() ? hoy() : ultimoDia(mes);
+  $('#f-fecha').min = inicio;
+  $('#f-fecha').max = fin;
+  $('#f-fecha').value = mov ? mov.fecha : esActual ? hoy() : fin;
   $('#f-nota-label').textContent = clase === 'extra' ? 'Descripción (opcional)' : 'Nota (opcional)';
   $('#f-nota').value = mov ? mov.nota : '';
   $('#f-error').textContent = '';
-  $('#f-borrar').hidden = !mov || clase === 'inicial'; // sin ingreso inicial no hay mes
+  $('#f-borrar').hidden = !mov || clase === 'inicial'; // sin ingreso inicial no hay ciclo
   previas();
   dlg.showModal();
   $('#f-monto').focus();
@@ -345,7 +435,8 @@ async function enviarMov() {
   const tipo = document.querySelector('[name=tipo]:checked');
   if (!monto) return error(ERROR_MONTO);
   if (clase === 'gasto' && !tipo) return error('Elegí un tipo de gasto.');
-  if (fecha.slice(0, 7) !== mes) return error(`La fecha tiene que ser de ${nombreMes(mes)}.`);
+  const { inicio, fin } = ciclo(mes);
+  if (!(fecha >= inicio && fecha <= fin)) return error(`La fecha tiene que estar entre el ${fechaCorta(inicio)} y el ${fechaCorta(fin)}.`);
 
   const previo = estado.movimientos.find((m) => m.id === id);
   const mov = {
@@ -362,9 +453,9 @@ async function enviarMov() {
 async function enviarInicial() {
   const monto = leerMonto($('#i-monto').value);
   if (!monto) { $('#i-error').textContent = ERROR_MONTO; return; }
-  const mes = mesActual();
+  const nuevo = cicloActual(), mes = nuevo.id;
   if (mes !== mesMostrado || abierto(mes)) return pintar();
-  const listo = await guardar({ ...estado, movimientos: [...estado.movimientos,
+  const listo = await guardar({ ...estado, ciclos: [...estado.ciclos, nuevo], movimientos: [...estado.movimientos,
     { id: nuevoId(), mes, clase: 'inicial', monto, fecha: hoy(), tipo: null, fijo: false, nota: '', creado: Date.now() }] });
   if (listo && fijosPendientes().length) ir('fijos');
 }
@@ -379,7 +470,7 @@ async function enviarFijos(form) {
     const monto = leerMonto(campo.value);
     if (!monto) { $('#r-error').textContent = ERROR_MONTO; campo.focus(); return; }
     const m = estado.movimientos.find((x) => x.id === li.dataset.id);
-    nuevos.push({ ...m, id: nuevoId(), mes, monto, fecha: mismoDia(m.fecha, mes), creado: Date.now() });
+    nuevos.push({ ...m, id: nuevoId(), mes, monto, fecha: mismoDia(m.fecha, ciclo(mes)), creado: Date.now() });
   }
   if (!nuevos.length) { $('#r-error').textContent = 'Marcá al menos un gasto, o tocá "No repetir ninguno".'; return; }
   if (await guardar({ ...estado, movimientos: [...estado.movimientos, ...nuevos], fijosRevisados: mes })) ir('inicio');
@@ -419,30 +510,40 @@ async function exportar() {
 }
 
 // Reconstruye el backup campo por campo; lanza un error si algo no cierra.
-function validarBackup(d) {
+function validarBackup(original) {
+  const d = migrar(original);
   const exigir = (c) => { if (!c) throw new Error('formato'); };
   const unicos = (l) => new Set(l).size === l.length;
-  exigir(d && d.version === 1 && Array.isArray(d.tipos) && Array.isArray(d.movimientos));
+  exigir(d && d.version === 2 && Array.isArray(d.ciclos) && Array.isArray(d.tipos) && Array.isArray(d.movimientos));
   const tipos = d.tipos.map((t) => {
     exigir(t && typeof t.id === 'string' && typeof t.nombre === 'string');
     return { id: t.id, nombre: t.nombre, archivado: !!t.archivado, color: t.color };
   });
+  const fechaReal = (f) => /^\d{4}-\d\d-\d\d$/.test(f) && sumarDias(f, 0) === f;
+  exigir(Number.isInteger(d.diaCobro) && d.diaCobro >= 1 && d.diaCobro <= 31);
+  const ciclos = d.ciclos.map((c, i) => {
+    exigir(c && typeof c.id === 'string' && fechaReal(c.inicio) && fechaReal(c.fin) && c.inicio <= c.fin);
+    exigir(i === 0 || c.inicio >= d.ciclos[i - 1].fin);
+    return { id: c.id, inicio: c.inicio, fin: c.fin, cerrado: !!c.cerrado };
+  });
+  const porId = new Map(ciclos.map((c) => [c.id, c]));
+  exigir(porId.size === ciclos.length);
   const ids = new Set(tipos.map((t) => t.id));
   const movimientos = d.movimientos.map((m) => {
     exigir(m && typeof m.id === 'string' && CLASES.includes(m.clase));
     exigir(Number.isSafeInteger(m.monto) && m.monto > 0 && m.monto <= MAX_CENTAVOS);
-    exigir(/^\d{4}-(0[1-9]|1[0-2])$/.test(m.mes) && /^\d{4}-\d\d-\d\d$/.test(m.fecha));
-    exigir(m.fecha.slice(0, 7) === m.mes && m.fecha >= `${m.mes}-01` && m.fecha <= ultimoDia(m.mes));
+    const c = porId.get(m.mes);
+    exigir(c && fechaReal(m.fecha) && m.fecha >= c.inicio && m.fecha <= c.fin);
     exigir(m.clase !== 'gasto' || ids.has(m.tipo));
     return { id: m.id, mes: m.mes, clase: m.clase, monto: m.monto, fecha: m.fecha,
       tipo: m.clase === 'gasto' ? m.tipo : null, fijo: m.clase === 'gasto' && m.fijo === true, nota: String(m.nota || ''), creado: Number(m.creado) || 0 };
   });
   exigir(unicos(d.tipos.map((t) => t.id)) && unicos(movimientos.map((m) => m.id)));
   const iniciales = movimientos.filter((m) => m.clase === 'inicial').map((m) => m.mes);
-  exigir(unicos(iniciales) && movimientos.every((m) => iniciales.includes(m.mes)));
+  exigir(unicos(iniciales) && iniciales.length === ciclos.length); // un ingreso inicial por ciclo
   const ultimoBackup = /^\d{4}-\d\d-\d\d$/.test(d.ultimoBackup) ? d.ultimoBackup : null;
-  const fijosRevisados = /^\d{4}-\d\d$/.test(d.fijosRevisados) ? d.fijosRevisados : null;
-  return conColores({ version: 1, ultimoBackup, tipos, movimientos, fijosRevisados });
+  const fijosRevisados = porId.has(d.fijosRevisados) ? d.fijosRevisados : null;
+  return conColores({ version: 2, ultimoBackup, tipos, movimientos, fijosRevisados, diaCobro: d.diaCobro, ciclos });
 }
 
 async function importar(archivo) {
@@ -466,6 +567,37 @@ const acciones = {
   },
   'no-repetir': async () => { if (await guardar({ ...estado, fijosRevisados: mesActual() })) ir('inicio'); },
   'ver-mes': (d) => ir('mes', d.mes),
+  'terminar-ciclo': async () => {
+    const { id, inicio } = cicloActual(), fin = hoy();
+    if (inicio === fin) return avisar('Todavía no se puede terminar', 'Este ciclo empezó hoy.');
+    if (!await abrirModal({ titulo: '¿Terminar este ciclo hoy?', boton: 'Terminar',
+      texto: `Pasa al historial y empieza uno nuevo, que te va a pedir tu ingreso.${avisoPosteriores(id, fin)}` })) return;
+    if (await guardar(conCiclo(estado, id, { fin, cerrado: true }))) ir('inicio');
+  },
+  // Reabre el último ciclo hasta el próximo cobro: si se terminó por error o el cobro se atrasó.
+  'seguir-ciclo': async () => {
+    const { id, inicio } = ultimoCiclo();
+    if (await guardar(conCiclo(estado, id, { fin: finDe(inicio, hoy()), cerrado: false }))) {
+      await avisar('Seguís con el ciclo anterior', 'Cuando cobres, tocá "Terminar ciclo" para empezar el nuevo.');
+    }
+  },
+  'dia-cobro': async () => {
+    const texto = await abrirModal({ titulo: '¿Qué día del mes cobrás?', boton: 'Guardar', numerico: true, valor: String(estado.diaCobro),
+      texto: 'Cada ciclo empieza ese día. Si un mes no lo tiene, empieza el último.',
+      validar: (v) => (/^\d{1,2}$/.test(v) && v >= 1 && v <= 31 ? '' : 'Ingresá un número del 1 al 31.') });
+    const dia = Number(texto);
+    if (!texto || dia === estado.diaCobro) return;
+    const actual = cicloActual();
+    let nuevo = { ...estado, diaCobro: dia }, aviso = '';
+    if (abierto(actual.id)) {
+      const fin = finDe(actual.inicio, hoy(), dia);
+      aviso = avisoPosteriores(actual.id, fin);
+      nuevo = conCiclo(nuevo, actual.id, { fin });
+    }
+    if (!await guardar(nuevo)) return;
+    const { fin } = cicloActual();
+    await avisar('Día de cobro actualizado', `El ciclo actual termina el ${fechaCorta(fin)} y el siguiente empieza el ${fechaCorta(sumarDias(fin, 1))}.${aviso}`);
+  },
   'nuevo-tipo': async () => {
     const nombre = await pedirNombre('Nuevo tipo de gasto', '');
     if (nombre) guardar({ ...estado, tipos: [...estado.tipos, { id: nuevoId(), nombre, archivado: false, color: colorLibre(estado.tipos, true) }] });
@@ -507,14 +639,18 @@ document.addEventListener('submit', async (e) => {
   enviando = true;
   try { await (e.target.id === 'form-mov' ? enviarMov() : e.target.id === 'form-fijos' ? enviarFijos(e.target) : enviarInicial()); } finally { enviando = false; }
 });
-// Si la app quedó abierta y cambió el mes, pasa sola al mes nuevo.
+// Si la app quedó abierta y terminó el ciclo, pasa sola al nuevo.
 const revisarMes = () => { if (estado && !document.hidden && mesActual() !== mesMostrado) pintar(); };
 document.addEventListener('visibilitychange', revisarMes);
 setInterval(revisarMes, 60000);
 
 // ---------- Arranque ----------
 (async () => {
-  try { estado = conColores((await leerEstado()) || estadoInicial()); }
+  try {
+    const guardado = await leerEstado();
+    if (guardado && guardado.version === 1) await escribir('copia-version-1', guardado); // por si la conversión falla
+    estado = conColores(migrar(guardado || estadoInicial()));
+  }
   catch (e) { vista.textContent = 'No se pudieron abrir los datos: ' + (e && e.message); return; }
   // Se guarda ya para que los tipos por defecto queden con ids estables.
   await guardar(estado);
